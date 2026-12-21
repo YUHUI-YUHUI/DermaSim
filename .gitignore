@@ -1,0 +1,27 @@
+# Build artifacts
+build/
+cmake-build-*/
+*.dylib
+*.so
+*.dll
+*.o
+*.a
+*.obj
+*.exe
+*.pdb
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Blender backup / heavy binary scene files
+*.blend
+*.blend1
+*.blend2
+
+# OS / IDE
+.DS_Store
+.vscode/
+.idea/
+compile_commands.json
