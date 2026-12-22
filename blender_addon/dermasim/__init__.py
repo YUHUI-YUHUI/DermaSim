@@ -16,9 +16,10 @@ import numpy as np
 
 from .bridge import DermaConfig, DermaPinchHandle, NativeSkinSolver
 from .shader_builder import (
+    COMP_DIR_ATTR_NAME,
     STRAIN_ATTR_NAME,
     build_derma_skin_material,
-    ensure_strain_attribute,
+    ensure_derma_attributes,
     set_heatmap_mode,
 )
 
@@ -67,8 +68,9 @@ def _collect_handles(scene: bpy.types.Scene, skin_obj: bpy.types.Object) -> list
 def _sync_solver_to_mesh(obj: bpy.types.Object, solver: NativeSkinSolver) -> None:
     mesh = obj.data
     mesh.vertices.foreach_set("co", solver.positions_view())
-    attr = ensure_strain_attribute(mesh)
-    attr.data.foreach_set("color", solver.strain_rgba_view())
+    strain_attr, dir_attr = ensure_derma_attributes(mesh)
+    strain_attr.data.foreach_set("color", solver.strain_rgba_view())
+    dir_attr.data.foreach_set("color", solver.comp_dir_rgba_view())
     mesh.update()
 
 
@@ -104,7 +106,7 @@ class DERMASIM_OT_InitSkin(bpy.types.Operator):
         solver = NativeSkinSolver(coords, tris, pinned_weights=pins)
         _ACTIVE_SOLVERS[obj.name] = solver
 
-        ensure_strain_attribute(obj.data)
+        ensure_derma_attributes(obj.data)
         mat = build_derma_skin_material("DermaSim_Skin_Mat", heatmap=False)
         if obj.data.materials:
             obj.data.materials[0] = mat

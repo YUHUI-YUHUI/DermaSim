@@ -93,13 +93,17 @@ static void testPinchPullStrainField() {
     REQUIRE(st.maxSlide > 0.05f);
 
     const float* rgba = derma_get_strain_rgba(s);
-    // Check sample vertex on left side (-0.25, 0) vs right side (+0.25, 0)
-    uint32_t leftIdx = 12 * 24 + 6;
-    uint32_t rightIdx = 12 * 24 + 18;
-    float leftStretch = rgba[leftIdx * 4 + 0];
-    float rightCompress = rgba[rightIdx * 4 + 1];
-    REQUIRE(leftStretch > 0.2f);
-    REQUIRE(rightCompress > 0.2f);
+    // Check peak stretch in left half (i < 12) vs peak compression in right half (i > 12)
+    float leftMaxStretch = 0.0f;
+    float rightMaxCompress = 0.0f;
+    for (uint32_t i = 2; i < 12; ++i) {
+        leftMaxStretch = std::fmax(leftMaxStretch, rgba[(12 * 24 + i) * 4 + 0]);
+    }
+    for (uint32_t i = 13; i < 22; ++i) {
+        rightMaxCompress = std::fmax(rightMaxCompress, rgba[(12 * 24 + i) * 4 + 1]);
+    }
+    REQUIRE(leftMaxStretch > 0.25f);
+    REQUIRE(rightMaxCompress > 0.25f);
 
     std::printf("[PASS] testPinchPullStrainField (maxStretch=%.3f, maxCompress=%.3f, maxSlide=%.3f)\n",
                 st.maxStretch, st.maxCompression, st.maxSlide);
@@ -127,10 +131,44 @@ static void testCapsuleCollision() {
     derma_destroy(s);
 }
 
+static void testDihedralBendingAndCompressionDir() {
+    auto mesh = makeSkinPatch(20, 20, 1.0f);
+    auto cfg = derma_default_config();
+    cfg.threadCount = 4;
+    auto* s = derma_create(mesh.numVerts, mesh.pos.data(), mesh.numTris, mesh.tris.data(), mesh.pins.data(), &cfg);
+
+    auto st0 = derma_get_stats(s);
+    REQUIRE(st0.bendingCount > 0);
+    REQUIRE(st0.bendColorGroups > 0);
+
+    // Compress patch along X by pulling right handle toward center
+    DermaPinchHandle h{};
+    h.restPos[0] = 0.15f; h.restPos[1] = 0.0f; h.restPos[2] = 0.0f;
+    h.pos[0] = 0.03f;     h.pos[1] = 0.0f;     h.pos[2] = 0.01f;
+    h.radius = 0.25f;     h.stiffness = 0.65f; h.active = 1;
+    derma_set_pinch_handles(s, &h, 1);
+
+    for (int f = 0; f < 15; ++f) derma_step(s, 1.0f / 60.0f);
+    const float* cdir = derma_get_comp_dir_rgba(s);
+    // In compressed zone near center (10, 10), compression axis should align strongly with X (|dx| > 0.7)
+    uint32_t idx = 10 * 20 + 10;
+    float dx = cdir[idx * 4 + 0] * 2.0f - 1.0f;
+    float dy = cdir[idx * 4 + 1] * 2.0f - 1.0f;
+    float dz = cdir[idx * 4 + 2] * 2.0f - 1.0f;
+    float norm = std::sqrt(dx * dx + dy * dy + dz * dz);
+    REQUIRE(std::fabs(norm - 1.0f) < 0.05f);
+    REQUIRE(std::fabs(dx) > 0.75f);
+
+    std::printf("[PASS] testDihedralBendingAndCompressionDir (bends=%u, colors=%u, compDir=(%.2f,%.2f,%.2f))\n",
+                st0.bendingCount, st0.bendColorGroups, dx, dy, dz);
+    derma_destroy(s);
+}
+
 int main() {
     testRestEquilibrium();
     testPinchPullStrainField();
     testCapsuleCollision();
+    testDihedralBendingAndCompressionDir();
     std::printf("All DermaSim C++17 solver tests passed!\n");
     return 0;
 }

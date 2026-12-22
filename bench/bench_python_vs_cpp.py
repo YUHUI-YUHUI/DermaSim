@@ -76,7 +76,7 @@ def main():
         verts, tris, pins, edges = make_grid(n)
         py_ms = python_xpbd_step_ms(verts, pins, edges)
 
-        cfg = DermaConfig(1.5e-4, 4.0e-4, 2.0e-4, 3.5e-2, 0.04, 6, 4, 1, 4.5)
+        cfg = DermaConfig(1.5e-4, 4.0e-4, 2.0e-3, 2.5e-4, 4.5e-2, 0.05, 6, 4, 1, 4.5)
         solver = NativeSkinSolver(verts, tris, pins, config=cfg)
         h = DermaPinchHandle()
         h.pos[:] = (0.12, 0.0, 0.03)

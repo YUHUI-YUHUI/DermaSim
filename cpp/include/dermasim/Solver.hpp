@@ -9,12 +9,6 @@
 
 namespace dermasim {
 
-struct Vec3 {
-    float x = 0.0f;
-    float y = 0.0f;
-    float z = 0.0f;
-};
-
 struct EdgeConstraint {
     uint32_t v0 = 0;
     uint32_t v1 = 0;
@@ -28,10 +22,18 @@ struct TriConstraint {
     uint32_t v2 = 0;
     float restArea = 0.0f;
     float lambda = 0.0f;
-    // Reference 2D local frame basis inverse Dm^{-1} (2x2 matrix stored row-major)
-    // Used for exact 2D continuum deformation gradient F = Ds * Dm^{-1} -> principal stretches (sigma1, sigma2)
+    // Reference 2D local frame basis inverse Dm^{-1} (2x2 row-major)
     float dmInv00 = 1.0f, dmInv01 = 0.0f;
     float dmInv10 = 0.0f, dmInv11 = 1.0f;
+};
+
+// Opposite-vertex XPBD bending constraint across interior shared edge (v0, v1):
+// preserves rest distance between opposite vertices (v2, v3) without acos/sin singularities.
+struct BendingConstraint {
+    uint32_t v2 = 0;
+    uint32_t v3 = 0;
+    float restLen = 0.0f;
+    float lambda = 0.0f;
 };
 
 struct ColorGroup {
@@ -58,6 +60,7 @@ public:
 
     const float* positionsXyz() const { return m_outPosXyz.data(); }
     const float* strainRgba() const { return m_outStrainRgba.data(); }
+    const float* compDirRgba() const { return m_outCompDirRgba.data(); }
     DermaStats stats() const { return m_stats; }
     uint32_t vertexCount() const { return m_numVerts; }
 
@@ -66,6 +69,7 @@ private:
     void computeBaseNormals();
     void solveEdgeRange(uint32_t begin, uint32_t end, float alphaTilde);
     void solveAreaRange(uint32_t begin, uint32_t end, float alphaTilde);
+    void solveBendingRange(uint32_t begin, uint32_t end, float alphaTilde);
     void solveSubcutaneousAndHandles(float dt);
     void solveCapsules();
     void computeStrainField();
@@ -74,34 +78,38 @@ private:
     DermaConfig m_cfg{};
     uint32_t m_numVerts = 0;
 
-    // SoA (Structure of Arrays) layout for cache-friendly hot-loop access
-    std::vector<float> m_px, m_py, m_pz;         // current positions
-    std::vector<float> m_prevX, m_prevY, m_prevZ;// previous substep positions
-    std::vector<float> m_vx, m_vy, m_vz;         // velocities
-    std::vector<float> m_restX, m_restY, m_restZ;// original rest positions
-    std::vector<float> m_baseX, m_baseY, m_baseZ;// animated subcutaneous target positions
-    std::vector<float> m_baseNx, m_baseNy, m_baseNz; // unit normals on base surface
-    std::vector<float> m_invMass;                // 0 = pinned, >0 = free
+    // SoA layout for cache-friendly hot-loop access
+    std::vector<float> m_px, m_py, m_pz;
+    std::vector<float> m_prevX, m_prevY, m_prevZ;
+    std::vector<float> m_vx, m_vy, m_vz;
+    std::vector<float> m_restX, m_restY, m_restZ;
+    std::vector<float> m_baseX, m_baseY, m_baseZ;
+    std::vector<float> m_baseNx, m_baseNy, m_baseNz;
+    std::vector<float> m_invMass;
 
-    // Reordered constraints grouped by graph color (lock-free parallel Gauss-Seidel!)
+    // Graph-colored constraint arrays (lock-free parallel Gauss-Seidel)
     std::vector<EdgeConstraint> m_edges;
     std::vector<ColorGroup> m_edgeColors;
 
     std::vector<TriConstraint> m_tris;
     std::vector<ColorGroup> m_triColors;
 
-    // Scratch accumulation arrays (preallocated once, ZERO heap allocation per step)
+    std::vector<BendingConstraint> m_bends;
+    std::vector<ColorGroup> m_bendColors;
+
+    // Preallocated scratch buffers (zero heap allocation per step)
     std::vector<float> m_accumStretch;
     std::vector<float> m_accumCompress;
     std::vector<float> m_accumWeight;
+    std::vector<float> m_accumDirX, m_accumDirY, m_accumDirZ;
 
-    // External interactive handles & capsule colliders
     std::vector<DermaPinchHandle> m_handles;
     std::vector<DermaCapsule> m_capsules;
 
-    // Interleaved zero-copy output buffers for Blender
+    // Interleaved zero-copy output buffers
     std::vector<float> m_outPosXyz;
     std::vector<float> m_outStrainRgba;
+    std::vector<float> m_outCompDirRgba;
 
     std::unique_ptr<WorkerPool> m_pool;
     DermaStats m_stats{};

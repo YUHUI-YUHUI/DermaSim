@@ -13,9 +13,10 @@ DermaConfig derma_default_config(void) {
     DermaConfig cfg{};
     cfg.stretchCompliance = 1.5e-4f;
     cfg.areaCompliance = 4.0e-4f;
-    cfg.normalAttachCompliance = 2.0e-4f;
-    cfg.tangentSlideCompliance = 3.5e-2f;
-    cfg.damping = 0.04f;
+    cfg.bendingCompliance = 2.0e-3f;
+    cfg.normalAttachCompliance = 2.5e-4f;
+    cfg.tangentSlideCompliance = 4.5e-2f;
+    cfg.damping = 0.05f;
     cfg.substeps = 6;
     cfg.solverIterations = 4;
     cfg.threadCount = 0; // auto
@@ -81,6 +82,10 @@ const float* derma_get_strain_rgba(const DermaSolverHandle* handle) {
     return handle ? handle->solver.strainRgba() : nullptr;
 }
 
+const float* derma_get_comp_dir_rgba(const DermaSolverHandle* handle) {
+    return handle ? handle->solver.compDirRgba() : nullptr;
+}
+
 void derma_copy_positions_xyz(const DermaSolverHandle* handle, float* outXyz) {
     if (!handle || !outXyz) return;
     std::memcpy(outXyz, handle->solver.positionsXyz(),
@@ -90,6 +95,12 @@ void derma_copy_positions_xyz(const DermaSolverHandle* handle, float* outXyz) {
 void derma_copy_strain_rgba(const DermaSolverHandle* handle, float* outRgba) {
     if (!handle || !outRgba) return;
     std::memcpy(outRgba, handle->solver.strainRgba(),
+                static_cast<size_t>(handle->solver.vertexCount()) * 4 * sizeof(float));
+}
+
+void derma_copy_comp_dir_rgba(const DermaSolverHandle* handle, float* outRgba) {
+    if (!handle || !outRgba) return;
+    std::memcpy(outRgba, handle->solver.compDirRgba(),
                 static_cast<size_t>(handle->solver.vertexCount()) * 4 * sizeof(float));
 }
 

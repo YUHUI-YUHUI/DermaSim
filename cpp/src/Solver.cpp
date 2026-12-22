@@ -1,6 +1,7 @@
 #include "dermasim/Solver.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -25,20 +26,22 @@ inline uint64_t edgeKey(uint32_t a, uint32_t b) {
     return (static_cast<uint64_t>(a) << 32) | static_cast<uint64_t>(b);
 }
 
-// Compute principal stretches (sigma_max, sigma_min) of a 2D triangle deformation
-// using the 3x2 deformation gradient F = Ds * Dm^{-1} and right Cauchy-Green tensor C = F^T F.
-inline void computeTrianglePrincipalStretches(
+// Compute principal stretches (sigma_max, sigma_min) AND the 3D principal compression
+// unit direction vector (along which the skin is compressed; wrinkles form perpendicular to it).
+inline void computeTrianglePrincipalStrain(
     float x0, float y0, float z0,
     float x1, float y1, float z1,
     float x2, float y2, float z2,
     const TriConstraint& tri,
     float& outSigmaMax,
-    float& outSigmaMin) {
-    // Current edge vectors e1 = p1 - p0, e2 = p2 - p0
+    float& outSigmaMin,
+    float& outCompDx,
+    float& outCompDy,
+    float& outCompDz) {
     const float e1x = x1 - x0, e1y = y1 - y0, e1z = z1 - z0;
     const float e2x = x2 - x0, e2y = y2 - y0, e2z = z2 - z0;
 
-    // F = [e1, e2] * Dm^{-1}  (3x2 matrix with columns f0, f1)
+    // F = [e1, e2] * Dm^{-1}  (3x2 columns f0, f1)
     const float f0x = e1x * tri.dmInv00 + e2x * tri.dmInv10;
     const float f0y = e1y * tri.dmInv00 + e2y * tri.dmInv10;
     const float f0z = e1z * tri.dmInv00 + e2z * tri.dmInv10;
@@ -47,12 +50,11 @@ inline void computeTrianglePrincipalStretches(
     const float f1y = e1y * tri.dmInv01 + e2y * tri.dmInv11;
     const float f1z = e1z * tri.dmInv01 + e2z * tri.dmInv11;
 
-    // Right Cauchy-Green tensor C = F^T F (symmetric 2x2: [c00, c01; c01, c11])
+    // Right Cauchy-Green tensor C = F^T F
     const float c00 = f0x * f0x + f0y * f0y + f0z * f0z;
     const float c11 = f1x * f1x + f1y * f1y + f1z * f1z;
     const float c01 = f0x * f1x + f0y * f1y + f0z * f1z;
 
-    // Eigenvalues of 2x2 symmetric matrix C give squared singular values (sigma^2)
     const float tr = 0.5f * (c00 + c11);
     const float diff = 0.5f * (c00 - c11);
     const float disc = std::sqrt(std::max(0.0f, diff * diff + c01 * c01));
@@ -62,6 +64,37 @@ inline void computeTrianglePrincipalStretches(
 
     outSigmaMax = std::sqrt(lamMax);
     outSigmaMin = std::sqrt(lamMin);
+
+    // 2D eigenvector of C corresponding to lamMin (direction of maximum compression in rest frame)
+    float vx = 1.0f, vy = 0.0f;
+    if (std::fabs(c01) > 1e-7f) {
+        vx = lamMin - c11;
+        vy = c01;
+        float vl = std::sqrt(vx * vx + vy * vy);
+        if (vl > 1e-7f) {
+            vx /= vl;
+            vy /= vl;
+        }
+    } else if (c11 < c00) {
+        vx = 0.0f;
+        vy = 1.0f;
+    }
+
+    // Push eigenvector forward to deformed 3D surface tangent space: d = F * v_min
+    float dx = f0x * vx + f1x * vy;
+    float dy = f0y * vx + f1y * vy;
+    float dz = f0z * vx + f1z * vy;
+    float dl = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (dl > 1e-7f) {
+        float inv = 1.0f / dl;
+        outCompDx = dx * inv;
+        outCompDy = dy * inv;
+        outCompDz = dz * inv;
+    } else {
+        outCompDx = 1.0f;
+        outCompDy = 0.0f;
+        outCompDz = 0.0f;
+    }
 }
 
 } // namespace
@@ -84,9 +117,13 @@ SkinSolver::SkinSolver(uint32_t numVerts,
     m_accumStretch.assign(numVerts, 0.0f);
     m_accumCompress.assign(numVerts, 0.0f);
     m_accumWeight.assign(numVerts, 0.0f);
+    m_accumDirX.assign(numVerts, 0.0f);
+    m_accumDirY.assign(numVerts, 0.0f);
+    m_accumDirZ.assign(numVerts, 0.0f);
 
     m_outPosXyz.resize(static_cast<size_t>(numVerts) * 3, 0.0f);
     m_outStrainRgba.resize(static_cast<size_t>(numVerts) * 4, 0.0f);
+    m_outCompDirRgba.resize(static_cast<size_t>(numVerts) * 4, 0.5f);
 
     for (uint32_t i = 0; i < numVerts; ++i) {
         const float x = restPositions[i * 3 + 0];
@@ -110,14 +147,20 @@ SkinSolver::SkinSolver(uint32_t numVerts,
     m_stats.vertexCount = m_numVerts;
     m_stats.edgeCount = static_cast<uint32_t>(m_edges.size());
     m_stats.triangleCount = static_cast<uint32_t>(m_tris.size());
+    m_stats.bendingCount = static_cast<uint32_t>(m_bends.size());
     m_stats.edgeColorGroups = static_cast<uint32_t>(m_edgeColors.size());
     m_stats.triColorGroups = static_cast<uint32_t>(m_triColors.size());
+    m_stats.bendColorGroups = static_cast<uint32_t>(m_bendColors.size());
 }
 
 void SkinSolver::buildTopologyAndColoring(uint32_t numTris, const uint32_t* triangles) {
-    // 1. Extract unique edges and build triangle rest frames (Dm^{-1})
-    std::unordered_map<uint64_t, uint32_t> edgeMap;
-    edgeMap.reserve(static_cast<size_t>(numTris) * 2);
+    struct EdgeAdjacency {
+        uint32_t v0 = 0, v1 = 0;
+        uint32_t opp0 = UINT32_MAX;
+        uint32_t opp1 = UINT32_MAX;
+    };
+    std::unordered_map<uint64_t, EdgeAdjacency> edgeAdj;
+    edgeAdj.reserve(static_cast<size_t>(numTris) * 2);
 
     std::vector<EdgeConstraint> rawEdges;
     rawEdges.reserve(static_cast<size_t>(numTris) * 2);
@@ -125,16 +168,20 @@ void SkinSolver::buildTopologyAndColoring(uint32_t numTris, const uint32_t* tria
     std::vector<TriConstraint> rawTris;
     rawTris.reserve(numTris);
 
-    auto addEdge = [&](uint32_t a, uint32_t b) {
+    auto registerEdge = [&](uint32_t a, uint32_t b, uint32_t opp) {
         uint64_t k = edgeKey(a, b);
-        if (edgeMap.find(k) != edgeMap.end()) return;
-        edgeMap.emplace(k, static_cast<uint32_t>(rawEdges.size()));
-        float dx = m_restX[b] - m_restX[a];
-        float dy = m_restY[b] - m_restY[a];
-        float dz = m_restZ[b] - m_restZ[a];
-        float len = std::sqrt(dx * dx + dy * dy + dz * dz);
-        if (len > 1e-7f) {
-            rawEdges.push_back({a, b, len, 0.0f});
+        auto it = edgeAdj.find(k);
+        if (it == edgeAdj.end()) {
+            float dx = m_restX[b] - m_restX[a];
+            float dy = m_restY[b] - m_restY[a];
+            float dz = m_restZ[b] - m_restZ[a];
+            float len = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (len > 1e-7f) {
+                rawEdges.push_back({a, b, len, 0.0f});
+            }
+            edgeAdj.emplace(k, EdgeAdjacency{a, b, opp, UINT32_MAX});
+        } else if (it->second.opp1 == UINT32_MAX && it->second.opp0 != opp) {
+            it->second.opp1 = opp;
         }
     };
 
@@ -144,9 +191,9 @@ void SkinSolver::buildTopologyAndColoring(uint32_t numTris, const uint32_t* tria
         uint32_t i2 = triangles[t * 3 + 2];
         if (i0 >= m_numVerts || i1 >= m_numVerts || i2 >= m_numVerts) continue;
 
-        addEdge(i0, i1);
-        addEdge(i1, i2);
-        addEdge(i2, i0);
+        registerEdge(i0, i1, i2);
+        registerEdge(i1, i2, i0);
+        registerEdge(i2, i0, i1);
 
         float e1x = m_restX[i1] - m_restX[i0];
         float e1y = m_restY[i1] - m_restY[i0];
@@ -158,12 +205,9 @@ void SkinSolver::buildTopologyAndColoring(uint32_t numTris, const uint32_t* tria
         float cx = e1y * e2z - e1z * e2y;
         float cy = e1z * e2x - e1x * e2z;
         float cz = e1x * e2y - e1y * e2x;
-        float crossLen = std::sqrt(cx * cx + cy * cy + cz * cz);
-        float area = 0.5f * crossLen;
+        float area = 0.5f * std::sqrt(cx * cx + cy * cy + cz * cz);
         if (area <= 1e-9f) continue;
 
-        // Build orthonormal 2D tangent basis (u, v) in rest triangle plane:
-        // u = normalize(e1), v = normalize(e2 - (e2.u)*u)
         float len1 = std::sqrt(e1x * e1x + e1y * e1y + e1z * e1z);
         if (len1 <= 1e-7f) continue;
         float invLen1 = 1.0f / len1;
@@ -176,15 +220,8 @@ void SkinSolver::buildTopologyAndColoring(uint32_t numTris, const uint32_t* tria
         float lenV = std::sqrt(vx * vx + vy * vy + vz * vz);
         if (lenV <= 1e-7f) continue;
 
-        // In local 2D rest frame:
-        // Dm = [ len1,  proj ]
-        //      [ 0,     lenV ]
-        // Dm^{-1} = [ 1/len1,  -proj / (len1 * lenV) ]
-        //           [ 0,        1/lenV               ]
         TriConstraint tc{};
-        tc.v0 = i0;
-        tc.v1 = i1;
-        tc.v2 = i2;
+        tc.v0 = i0; tc.v1 = i1; tc.v2 = i2;
         tc.restArea = area;
         tc.dmInv00 = invLen1;
         tc.dmInv01 = -proj / (len1 * lenV);
@@ -193,90 +230,67 @@ void SkinSolver::buildTopologyAndColoring(uint32_t numTris, const uint32_t* tria
         rawTris.push_back(tc);
     }
 
-    // 2. Greedy Graph Coloring for Edge Constraints (enables lock-free parallel Gauss-Seidel)
-    {
-        std::vector<uint32_t> colorOf(rawEdges.size(), UINT32_MAX);
+    // Build opposite-vertex XPBD bending constraints for all interior shared edges
+    std::vector<BendingConstraint> rawBends;
+    rawBends.reserve(edgeAdj.size());
+    for (const auto& kv : edgeAdj) {
+        const auto& adj = kv.second;
+        if (adj.opp0 == UINT32_MAX || adj.opp1 == UINT32_MAX) continue;
+        float dx = m_restX[adj.opp1] - m_restX[adj.opp0];
+        float dy = m_restY[adj.opp1] - m_restY[adj.opp0];
+        float dz = m_restZ[adj.opp1] - m_restZ[adj.opp0];
+        float len = std::sqrt(dx * dx + dy * dy + dz * dz);
+        if (len > 1e-7f) {
+            rawBends.push_back({adj.opp0, adj.opp1, len, 0.0f});
+        }
+    }
+
+    // Generic greedy graph coloring helper
+    auto colorConstraints = [&](auto& rawList, auto& outList, auto& outGroups, auto getVerts) {
+        std::vector<uint32_t> colorOf(rawList.size(), UINT32_MAX);
         std::vector<std::vector<uint32_t>> vertUsedColors(m_numVerts);
         uint32_t maxColor = 0;
 
-        for (size_t e = 0; e < rawEdges.size(); ++e) {
-            uint32_t a = rawEdges[e].v0;
-            uint32_t b = rawEdges[e].v1;
+        for (size_t idx = 0; idx < rawList.size(); ++idx) {
+            auto verts = getVerts(rawList[idx]);
             uint32_t c = 0;
             while (true) {
                 bool conflict = false;
-                for (uint32_t uc : vertUsedColors[a]) {
-                    if (uc == c) { conflict = true; break; }
-                }
-                if (!conflict) {
-                    for (uint32_t uc : vertUsedColors[b]) {
+                for (uint32_t v : verts) {
+                    for (uint32_t uc : vertUsedColors[v]) {
                         if (uc == c) { conflict = true; break; }
                     }
+                    if (conflict) break;
                 }
                 if (!conflict) break;
                 ++c;
             }
-            colorOf[e] = c;
-            vertUsedColors[a].push_back(c);
-            vertUsedColors[b].push_back(c);
+            colorOf[idx] = c;
+            for (uint32_t v : verts) vertUsedColors[v].push_back(c);
             if (c + 1 > maxColor) maxColor = c + 1;
         }
 
         std::vector<std::vector<uint32_t>> buckets(maxColor);
-        for (size_t e = 0; e < rawEdges.size(); ++e) {
-            buckets[colorOf[e]].push_back(static_cast<uint32_t>(e));
+        for (size_t idx = 0; idx < rawList.size(); ++idx) {
+            buckets[colorOf[idx]].push_back(static_cast<uint32_t>(idx));
         }
-
-        m_edges.clear();
-        m_edges.reserve(rawEdges.size());
-        m_edgeColors.clear();
+        outList.clear();
+        outList.reserve(rawList.size());
+        outGroups.clear();
         for (const auto& b : buckets) {
             if (b.empty()) continue;
-            uint32_t off = static_cast<uint32_t>(m_edges.size());
-            for (uint32_t idx : b) m_edges.push_back(rawEdges[idx]);
-            m_edgeColors.push_back({off, static_cast<uint32_t>(b.size())});
+            uint32_t off = static_cast<uint32_t>(outList.size());
+            for (uint32_t i : b) outList.push_back(rawList[i]);
+            outGroups.push_back({off, static_cast<uint32_t>(b.size())});
         }
-    }
+    };
 
-    // 3. Greedy Graph Coloring for Triangle Area Constraints
-    {
-        std::vector<uint32_t> colorOf(rawTris.size(), UINT32_MAX);
-        std::vector<std::vector<uint32_t>> vertUsedColors(m_numVerts);
-        uint32_t maxColor = 0;
-
-        for (size_t t = 0; t < rawTris.size(); ++t) {
-            uint32_t vs[3] = {rawTris[t].v0, rawTris[t].v1, rawTris[t].v2};
-            uint32_t c = 0;
-            while (true) {
-                bool conflict = false;
-                for (int k = 0; k < 3 && !conflict; ++k) {
-                    for (uint32_t uc : vertUsedColors[vs[k]]) {
-                        if (uc == c) { conflict = true; break; }
-                    }
-                }
-                if (!conflict) break;
-                ++c;
-            }
-            colorOf[t] = c;
-            for (int k = 0; k < 3; ++k) vertUsedColors[vs[k]].push_back(c);
-            if (c + 1 > maxColor) maxColor = c + 1;
-        }
-
-        std::vector<std::vector<uint32_t>> buckets(maxColor);
-        for (size_t t = 0; t < rawTris.size(); ++t) {
-            buckets[colorOf[t]].push_back(static_cast<uint32_t>(t));
-        }
-
-        m_tris.clear();
-        m_tris.reserve(rawTris.size());
-        m_triColors.clear();
-        for (const auto& b : buckets) {
-            if (b.empty()) continue;
-            uint32_t off = static_cast<uint32_t>(m_tris.size());
-            for (uint32_t idx : b) m_tris.push_back(rawTris[idx]);
-            m_triColors.push_back({off, static_cast<uint32_t>(b.size())});
-        }
-    }
+    colorConstraints(rawEdges, m_edges, m_edgeColors,
+        [](const EdgeConstraint& e) { return std::array<uint32_t, 2>{e.v0, e.v1}; });
+    colorConstraints(rawTris, m_tris, m_triColors,
+        [](const TriConstraint& t) { return std::array<uint32_t, 3>{t.v0, t.v1, t.v2}; });
+    colorConstraints(rawBends, m_bends, m_bendColors,
+        [](const BendingConstraint& b) { return std::array<uint32_t, 2>{b.v2, b.v3}; });
 }
 
 void SkinSolver::computeBaseNormals() {
@@ -286,12 +300,8 @@ void SkinSolver::computeBaseNormals() {
 
     for (const auto& tri : m_tris) {
         uint32_t i0 = tri.v0, i1 = tri.v1, i2 = tri.v2;
-        float e1x = m_baseX[i1] - m_baseX[i0];
-        float e1y = m_baseY[i1] - m_baseY[i0];
-        float e1z = m_baseZ[i1] - m_baseZ[i0];
-        float e2x = m_baseX[i2] - m_baseX[i0];
-        float e2y = m_baseY[i2] - m_baseY[i0];
-        float e2z = m_baseZ[i2] - m_baseZ[i0];
+        float e1x = m_baseX[i1] - m_baseX[i0], e1y = m_baseY[i1] - m_baseY[i0], e1z = m_baseZ[i1] - m_baseZ[i0];
+        float e2x = m_baseX[i2] - m_baseX[i0], e2y = m_baseY[i2] - m_baseY[i0], e2z = m_baseZ[i2] - m_baseZ[i0];
 
         float nx = e1y * e2z - e1z * e2y;
         float ny = e1z * e2x - e1x * e2z;
@@ -306,9 +316,7 @@ void SkinSolver::computeBaseNormals() {
         float l = std::sqrt(m_baseNx[i] * m_baseNx[i] + m_baseNy[i] * m_baseNy[i] + m_baseNz[i] * m_baseNz[i]);
         if (l > 1e-7f) {
             float inv = 1.0f / l;
-            m_baseNx[i] *= inv;
-            m_baseNy[i] *= inv;
-            m_baseNz[i] *= inv;
+            m_baseNx[i] *= inv; m_baseNy[i] *= inv; m_baseNz[i] *= inv;
         } else {
             m_baseNz[i] = 1.0f;
         }
@@ -337,7 +345,6 @@ void SkinSolver::updateBasePositions(const float* basePositions, uint32_t numVer
         m_baseX[i] = basePositions[i * 3 + 0];
         m_baseY[i] = basePositions[i * 3 + 1];
         m_baseZ[i] = basePositions[i * 3 + 2];
-        // Pinned vertices follow base surface strictly
         if (m_invMass[i] == 0.0f) {
             m_px[i] = m_baseX[i];
             m_py[i] = m_baseY[i];
@@ -367,8 +374,7 @@ void SkinSolver::solveEdgeRange(uint32_t begin, uint32_t end, float alphaTilde) 
     for (uint32_t e = begin; e < end; ++e) {
         auto& c = m_edges[e];
         uint32_t i0 = c.v0, i1 = c.v1;
-        float w0 = m_invMass[i0];
-        float w1 = m_invMass[i1];
+        float w0 = m_invMass[i0], w1 = m_invMass[i1];
         float wSum = w0 + w1;
         if (wSum <= 0.0f) continue;
 
@@ -387,15 +393,11 @@ void SkinSolver::solveEdgeRange(uint32_t begin, uint32_t end, float alphaTilde) 
 
         if (w0 > 0.0f) {
             float s0 = -w0 * dLambda;
-            m_px[i0] += nx * s0;
-            m_py[i0] += ny * s0;
-            m_pz[i0] += nz * s0;
+            m_px[i0] += nx * s0; m_py[i0] += ny * s0; m_pz[i0] += nz * s0;
         }
         if (w1 > 0.0f) {
             float s1 = w1 * dLambda;
-            m_px[i1] += nx * s1;
-            m_py[i1] += ny * s1;
-            m_pz[i1] += nz * s1;
+            m_px[i1] += nx * s1; m_py[i1] += ny * s1; m_pz[i1] += nz * s1;
         }
     }
 }
@@ -422,10 +424,6 @@ void SkinSolver::solveAreaRange(uint32_t begin, uint32_t end, float alphaTilde) 
         float invCross = 0.5f / crossLen;
         float nx = cx * invCross, ny = cy * invCross, nz = cz * invCross;
 
-        // Area gradients wrt p1, p2, p0:
-        // grad1 = n x (p0 - p2) = (p2 - p0) x n = e2 x n
-        // grad2 = (p0 - p1) x n = -e1 x n = n x e1
-        // grad0 = -(grad1 + grad2)
         float g1x = e2y * nz - e2z * ny;
         float g1y = e2z * nx - e2x * nz;
         float g1z = e2x * ny - e2y * nx;
@@ -446,20 +444,41 @@ void SkinSolver::solveAreaRange(uint32_t begin, uint32_t end, float alphaTilde) 
         float dLambda = (-C - alphaTilde * c.lambda) / denom;
         c.lambda += dLambda;
 
+        if (w0 > 0.0f) { m_px[i0] += w0 * dLambda * g0x; m_py[i0] += w0 * dLambda * g0y; m_pz[i0] += w0 * dLambda * g0z; }
+        if (w1 > 0.0f) { m_px[i1] += w1 * dLambda * g1x; m_py[i1] += w1 * dLambda * g1y; m_pz[i1] += w1 * dLambda * g1z; }
+        if (w2 > 0.0f) { m_px[i2] += w2 * dLambda * g2x; m_py[i2] += w2 * dLambda * g2y; m_pz[i2] += w2 * dLambda * g2z; }
+    }
+}
+
+void SkinSolver::solveBendingRange(uint32_t begin, uint32_t end, float alphaTilde) {
+    // Singularity-free XPBD opposite-vertex bending constraint across shared interior edges
+    for (uint32_t b = begin; b < end; ++b) {
+        auto& c = m_bends[b];
+        uint32_t i0 = c.v2, i1 = c.v3;
+        float w0 = m_invMass[i0], w1 = m_invMass[i1];
+        float wSum = w0 + w1;
+        if (wSum <= 0.0f) continue;
+
+        float dx = m_px[i1] - m_px[i0];
+        float dy = m_py[i1] - m_py[i0];
+        float dz = m_pz[i1] - m_pz[i0];
+        float len = std::sqrt(dx * dx + dy * dy + dz * dz);
+        if (len < 1e-7f) continue;
+
+        float C = len - c.restLen;
+        float dLambda = (-C - alphaTilde * c.lambda) / (wSum + alphaTilde);
+        c.lambda += dLambda;
+
+        float invLen = 1.0f / len;
+        float nx = dx * invLen, ny = dy * invLen, nz = dz * invLen;
+
         if (w0 > 0.0f) {
-            m_px[i0] += w0 * dLambda * g0x;
-            m_py[i0] += w0 * dLambda * g0y;
-            m_pz[i0] += w0 * dLambda * g0z;
+            float s0 = -w0 * dLambda;
+            m_px[i0] += nx * s0; m_py[i0] += ny * s0; m_pz[i0] += nz * s0;
         }
         if (w1 > 0.0f) {
-            m_px[i1] += w1 * dLambda * g1x;
-            m_py[i1] += w1 * dLambda * g1y;
-            m_pz[i1] += w1 * dLambda * g1z;
-        }
-        if (w2 > 0.0f) {
-            m_px[i2] += w2 * dLambda * g2x;
-            m_py[i2] += w2 * dLambda * g2y;
-            m_pz[i2] += w2 * dLambda * g2z;
+            float s1 = w1 * dLambda;
+            m_px[i1] += nx * s1; m_py[i1] += ny * s1; m_pz[i1] += nz * s1;
         }
     }
 }
@@ -478,8 +497,7 @@ void SkinSolver::solveSubcutaneousAndHandles(float dt) {
             continue;
         }
 
-        // Anisotropic subcutaneous tether:
-        // Decompose offset from base surface into normal (stiff) & tangential (sliding) components
+        // Anisotropic subcutaneous tether
         float dx = m_px[i] - m_baseX[i];
         float dy = m_py[i] - m_baseY[i];
         float dz = m_pz[i] - m_baseZ[i];
@@ -498,7 +516,7 @@ void SkinSolver::solveSubcutaneousAndHandles(float dt) {
         m_py[i] += corrN * ny + corrT * ty;
         m_pz[i] += corrN * nz + corrT * tz;
 
-        // Interactive soft pinch / pull handles (using rest-pose distance falloff)
+        // Smooth Gaussian pinch/pull handles (eliminates sharp circular rim folds)
         for (const auto& h : m_handles) {
             if (!h.active || h.radius <= 1e-5f) continue;
             float rx = m_restX[i] - h.restPos[0];
@@ -507,9 +525,10 @@ void SkinSolver::solveSubcutaneousAndHandles(float dt) {
             float dist = std::sqrt(rx * rx + ry * ry + rz * rz);
             if (dist >= h.radius) continue;
 
-            float falloff = smoothstep01(1.0f - dist / h.radius);
-            float pull = clamp01(falloff * h.stiffness);
-            // Target = restPos + (handle.pos - handle.restPos) = handle.pos + (rest - handle.restPos)
+            float u = dist / h.radius;
+            float gauss = std::exp(-3.2f * u * u) * smoothstep01(1.0f - u);
+            float pull = clamp01(gauss * h.stiffness);
+
             float targetX = h.pos[0] + rx;
             float targetY = h.pos[1] + ry;
             float targetZ = h.pos[2] + rz;
@@ -581,9 +600,9 @@ void SkinSolver::step(float dt) {
 
     const float alphaStretch = m_cfg.stretchCompliance * invH2;
     const float alphaArea = m_cfg.areaCompliance * invH2;
+    const float alphaBend = m_cfg.bendingCompliance * invH2;
 
     for (uint32_t s = 0; s < substeps; ++s) {
-        // 1. Semi-implicit prediction
         for (uint32_t i = 0; i < m_numVerts; ++i) {
             m_prevX[i] = m_px[i];
             m_prevY[i] = m_py[i];
@@ -595,11 +614,10 @@ void SkinSolver::step(float dt) {
             }
         }
 
-        // Reset XPBD Lagrange multipliers per substep
         for (auto& e : m_edges) e.lambda = 0.0f;
         for (auto& t : m_tris) t.lambda = 0.0f;
+        for (auto& b : m_bends) b.lambda = 0.0f;
 
-        // 2. XPBD Constraint Projection (Graph-Colored Parallel Gauss-Seidel via persistent WorkerPool)
         for (uint32_t it = 0; it < iters; ++it) {
             for (const auto& grp : m_edgeColors) {
                 m_pool->parallelFor(grp.offset, grp.offset + grp.count,
@@ -609,11 +627,16 @@ void SkinSolver::step(float dt) {
                 m_pool->parallelFor(grp.offset, grp.offset + grp.count,
                     [this, alphaArea](uint32_t b, uint32_t e) { solveAreaRange(b, e, alphaArea); });
             }
+            if (m_cfg.bendingCompliance > 0.0f) {
+                for (const auto& grp : m_bendColors) {
+                    m_pool->parallelFor(grp.offset, grp.offset + grp.count,
+                        [this, alphaBend](uint32_t b, uint32_t e) { solveBendingRange(b, e, alphaBend); });
+                }
+            }
             solveSubcutaneousAndHandles(h);
             solveCapsules();
         }
 
-        // 3. Velocity update with damping
         for (uint32_t i = 0; i < m_numVerts; ++i) {
             if (m_invMass[i] > 0.0f) {
                 m_vx[i] = (m_px[i] - m_prevX[i]) * invH * damp;
@@ -636,34 +659,49 @@ void SkinSolver::computeStrainField() {
     std::fill(m_accumStretch.begin(), m_accumStretch.end(), 0.0f);
     std::fill(m_accumCompress.begin(), m_accumCompress.end(), 0.0f);
     std::fill(m_accumWeight.begin(), m_accumWeight.end(), 0.0f);
+    std::fill(m_accumDirX.begin(), m_accumDirX.end(), 0.0f);
+    std::fill(m_accumDirY.begin(), m_accumDirY.end(), 0.0f);
+    std::fill(m_accumDirZ.begin(), m_accumDirZ.end(), 0.0f);
 
     for (const auto& tri : m_tris) {
         uint32_t i0 = tri.v0, i1 = tri.v1, i2 = tri.v2;
         float sMax = 1.0f, sMin = 1.0f;
-        computeTrianglePrincipalStretches(
+        float cdx = 1.0f, cdy = 0.0f, cdz = 0.0f;
+        computeTrianglePrincipalStrain(
             m_px[i0], m_py[i0], m_pz[i0],
             m_px[i1], m_py[i1], m_pz[i1],
             m_px[i2], m_py[i2], m_pz[i2],
-            tri, sMax, sMin);
+            tri, sMax, sMin, cdx, cdy, cdz);
 
         float stretch = std::max(0.0f, sMax - 1.0f);
         float compress = std::max(0.0f, 1.0f - sMin);
         float w = tri.restArea;
+        float dirW = w * (compress + 1e-4f);
 
-        m_accumStretch[i0] += stretch * w; m_accumCompress[i0] += compress * w; m_accumWeight[i0] += w;
-        m_accumStretch[i1] += stretch * w; m_accumCompress[i1] += compress * w; m_accumWeight[i1] += w;
-        m_accumStretch[i2] += stretch * w; m_accumCompress[i2] += compress * w; m_accumWeight[i2] += w;
+        auto accumVert = [&](uint32_t vi) {
+            m_accumStretch[vi] += stretch * w;
+            m_accumCompress[vi] += compress * w;
+            m_accumWeight[vi] += w;
+            // Nematic sign-aligned accumulation so +/- eigenvectors do not cancel
+            float dot = m_accumDirX[vi] * cdx + m_accumDirY[vi] * cdy + m_accumDirZ[vi] * cdz;
+            float sign = (dot < 0.0f) ? -1.0f : 1.0f;
+            m_accumDirX[vi] += sign * cdx * dirW;
+            m_accumDirY[vi] += sign * cdy * dirW;
+            m_accumDirZ[vi] += sign * cdz * dirW;
+        };
+        accumVert(i0);
+        accumVert(i1);
+        accumVert(i2);
     }
 
     float maxS = 0.0f, maxC = 0.0f, maxSl = 0.0f;
-    const float scale = (m_cfg.strainScale > 1e-5f) ? m_cfg.strainScale : 4.0f;
+    const float scale = (m_cfg.strainScale > 1e-5f) ? m_cfg.strainScale : 4.5f;
 
     for (uint32_t i = 0; i < m_numVerts; ++i) {
         float invW = (m_accumWeight[i] > 1e-10f) ? (1.0f / m_accumWeight[i]) : 0.0f;
         float rawStretch = m_accumStretch[i] * invW;
         float rawCompress = m_accumCompress[i] * invW;
 
-        // Tangential slide magnitude relative to subcutaneous base
         float dx = m_px[i] - m_baseX[i];
         float dy = m_py[i] - m_baseY[i];
         float dz = m_pz[i] - m_baseZ[i];
@@ -686,6 +724,27 @@ void SkinSolver::computeStrainField() {
         m_outStrainRgba[i * 4 + 1] = g;
         m_outStrainRgba[i * 4 + 2] = b;
         m_outStrainRgba[i * 4 + 3] = a;
+
+        // Normalize principal compression direction and pack to [0, 1] RGBA
+        float dl = std::sqrt(m_accumDirX[i] * m_accumDirX[i] +
+                             m_accumDirY[i] * m_accumDirY[i] +
+                             m_accumDirZ[i] * m_accumDirZ[i]);
+        float ux = 1.0f, uy = 0.0f, uz = 0.0f;
+        if (dl > 1e-8f) {
+            float inv = 1.0f / dl;
+            ux = m_accumDirX[i] * inv;
+            uy = m_accumDirY[i] * inv;
+            uz = m_accumDirZ[i] * inv;
+            // Canonical hemisphere sign so adjacent vertices never create +/- sign-flip seams in shaders
+            if (ux < -1e-4f || (std::fabs(ux) <= 1e-4f && uy < -1e-4f) ||
+                (std::fabs(ux) <= 1e-4f && std::fabs(uy) <= 1e-4f && uz < 0.0f)) {
+                ux = -ux; uy = -uy; uz = -uz;
+            }
+        }
+        m_outCompDirRgba[i * 4 + 0] = clamp01(0.5f * ux + 0.5f);
+        m_outCompDirRgba[i * 4 + 1] = clamp01(0.5f * uy + 0.5f);
+        m_outCompDirRgba[i * 4 + 2] = clamp01(0.5f * uz + 0.5f);
+        m_outCompDirRgba[i * 4 + 3] = g;
     }
 
     m_stats.maxStretch = maxS;

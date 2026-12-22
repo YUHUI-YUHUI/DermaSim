@@ -15,6 +15,7 @@ class DermaConfig(ctypes.Structure):
     _fields_ = [
         ("stretchCompliance", ctypes.c_float),
         ("areaCompliance", ctypes.c_float),
+        ("bendingCompliance", ctypes.c_float),
         ("normalAttachCompliance", ctypes.c_float),
         ("tangentSlideCompliance", ctypes.c_float),
         ("damping", ctypes.c_float),
@@ -49,8 +50,10 @@ class DermaStats(ctypes.Structure):
         ("vertexCount", ctypes.c_uint32),
         ("edgeCount", ctypes.c_uint32),
         ("triangleCount", ctypes.c_uint32),
+        ("bendingCount", ctypes.c_uint32),
         ("edgeColorGroups", ctypes.c_uint32),
         ("triColorGroups", ctypes.c_uint32),
+        ("bendColorGroups", ctypes.c_uint32),
         ("maxStretch", ctypes.c_float),
         ("maxCompression", ctypes.c_float),
         ("maxSlide", ctypes.c_float),
@@ -139,6 +142,9 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
     lib.derma_get_strain_rgba.argtypes = [c_void_p]
     lib.derma_get_strain_rgba.restype = c_float_p
 
+    lib.derma_get_comp_dir_rgba.argtypes = [c_void_p]
+    lib.derma_get_comp_dir_rgba.restype = c_float_p
+
     lib.derma_get_stats.argtypes = [c_void_p]
     lib.derma_get_stats.restype = DermaStats
 
@@ -223,6 +229,10 @@ class NativeSkinSolver:
 
     def strain_rgba_view(self) -> np.ndarray:
         ptr = self._lib.derma_get_strain_rgba(self._handle)
+        return np.ctypeslib.as_array(ptr, shape=(self.num_verts * 4,))
+
+    def comp_dir_rgba_view(self) -> np.ndarray:
+        ptr = self._lib.derma_get_comp_dir_rgba(self._handle)
         return np.ctypeslib.as_array(ptr, shape=(self.num_verts * 4,))
 
     def stats(self) -> DermaStats:
